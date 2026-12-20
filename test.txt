@@ -1,0 +1,4 @@
+این یک فایل تستی است.
+
+World War Bot — GitHub write test
+Created on 2026-12-20.
