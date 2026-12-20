@@ -1065,16 +1065,21 @@ class AdminSystem:
             if started:
                 sec = int((now_utc() - started).total_seconds())
                 lines.append(f"مدت Session فعلی: {sec // 60} دقیقه")
-        day = now_tehran().strftime("%Y-%m-%d")
-        try:
-            drow = await self.db.fetchrow(
-                "SELECT * FROM ng_staff_daily WHERE player_id=$1 AND day=$2",
-                (int(pid), day),
-            )
-            if drow:
-                lines.append(f"امروز: {int(drow.get('duty_seconds') or 0)//60} دقیقه Duty")
-        except Exception:
-            pass
+        # Lifetime counters are aggregated from persistent daily stats and action logs.
+        stats = await self.staff_lifetime_stats(int(pid))
+        total_seconds = int(stats.get("duty_seconds") or 0)
+        if on and st.get("duty_started_at"):
+            started = parse_iso(st.get("duty_started_at"))
+            if started:
+                total_seconds += max(0, int((now_utc() - started).total_seconds()))
+        lines.extend([
+            f"تایم کلی On Duty: {total_seconds // 3600} ساعت",
+            f"تعداد تیکت‌هایی که قبول کردی: {int(stats.get('tickets') or 0)}",
+            f"تعداد بیانیه‌ها: {int(stats.get('statements') or 0)}",
+            f"تعداد قوانین‌ها: {int(stats.get('rules') or 0)}",
+            f"تعداد کسانی که بن کرده‌ای: {int(stats.get('bans') or 0)}",
+            f"تعداد کسانی که آن‌بن کرده‌ای: {int(stats.get('unbans') or 0)}",
+        ])
         return "\n".join(lines)
 
     # ── Jail ────────────────────────────────────────────────────────────
@@ -1817,7 +1822,7 @@ class AdminSystem:
     async def staff_lifetime_stats(self, pid: int) -> dict:
         """Aggregate staff action stats for owner profile."""
         pid = int(pid)
-        out = {"tickets": 0, "rules": 0, "statements": 0, "train_sent": 0, "train_accepted": 0, "duty_seconds": 0}
+        out = {"tickets": 0, "rules": 0, "statements": 0, "train_sent": 0, "train_accepted": 0, "duty_seconds": 0, "bans": 0, "unbans": 0}
         try:
             row = await self.db.fetchrow(
                 """
@@ -1851,6 +1856,16 @@ class AdminSystem:
                         pass
         except Exception:
             log.exception("staff_lifetime_stats")
+        # Count successful moderation actions from the permanent action log.
+        try:
+            for action, key in (("ban", "bans"), ("unban", "unbans")):
+                row = await self.db.fetchrow(
+                    "SELECT COUNT(*) AS c FROM ng_admin_action_logs WHERE admin_id=$1 AND action=$2",
+                    (pid, action),
+                )
+                out[key] = int((row or {}).get("c") or 0)
+        except Exception:
+            log.exception("staff ban lifetime stats")
         # train requests table
         try:
             r1 = await self.db.fetchrow(
