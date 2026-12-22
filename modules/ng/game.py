@@ -668,16 +668,26 @@ class Game:
             log.exception("ensure_train_schema")
 
     async def is_staff_or_owner(self, pid: int) -> bool:
-        if self.is_owner(int(pid)):
-            return True
         try:
             adm = getattr(self, "admin_sys", None)
             if adm:
+                # Vacation staff act as normal players
+                rk = None
+                try:
+                    rk = await adm.get_rank(int(pid))
+                except Exception:
+                    pass
+                if rk == "vacation":
+                    return False
                 st = await adm.get_staff(int(pid))
                 if st and str(st.get("rank") or "").strip():
+                    if str(st.get("rank") or "").lower().strip() == "vacation":
+                        return False
                     return True
         except Exception:
             log.exception("is_staff_or_owner")
+        if self.is_owner(int(pid)):
+            return True
         return False
 
     async def staff_chat_targets(self) -> list:

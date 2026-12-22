@@ -762,11 +762,107 @@ class AdminSystem:
             f"✅ کاربر {target} برای {hours_txt} ساعت Vacation شد.\n"
             f"رنک قبلی: {rank_label(prev)}\n"
             f"تا: {until.astimezone(TEHRAN).strftime('%Y/%m/%d %H:%M')} (تهران)\n"
-            f"کشور استاف برداشته شد؛ آمار duty/بن/تیم حفظ شد."
+            f"کشور استاف برداشته شد؛ آمار duty/بن/تیم حفظ شد.\n"
+            f"در این مدت مثل پلیر عادی است (خرید/گرفتن کشور آزاد).\n"
+            f"با پایان سفر، کشورش توسط سرور نابود می‌شود و دوباره استاف می‌شود."
         )
 
+    async def _server_destroy_vacation_country(self, pid: int) -> str | None:
+        """Destroy the player's non-staff country at end of vacation. Returns country label or None."""
+        pid = int(pid)
+        try:
+            prow = await self.db.fetchrow(
+                "SELECT country_code FROM ng_players WHERE player_id=$1",
+                (pid,),
+            )
+        except Exception:
+            prow = None
+        code = str((prow or {}).get("country_code") or "").strip().upper()
+        if not code:
+            # also check ownership on countries table
+            try:
+                crow = await self.db.fetchrow(
+                    """
+                    SELECT country_code, name_fa, flag, entity_type
+                    FROM ng_countries
+                    WHERE owner_player_id=$1
+                    ORDER BY country_code
+                    LIMIT 1
+                    """,
+                    (pid,),
+                )
+            except Exception:
+                crow = None
+            if not crow:
+                return None
+            code = str(crow.get("country_code") or "").strip().upper()
+        if not code:
+            return None
+        try:
+            crow = await self.db.fetchrow(
+                "SELECT country_code, name_fa, flag, entity_type FROM ng_countries WHERE country_code=$1",
+                (code,),
+            )
+        except Exception:
+            crow = None
+        entity = str((crow or {}).get("entity_type") or "")
+        # Don't "destroy" staff_hidden countries — those are cleared via apply_staff_account path
+        if entity == "staff_hidden" or code in ("HELPER", "MSTAFF", "ASTAFF", "COSTAFF"):
+            return None
+        name = (crow or {}).get("name_fa") or code
+        flag = (crow or {}).get("flag") or ""
+        label = f"{flag} {name}".strip() if flag else str(name)
+
+        try:
+            # snapshot if game supports it
+            g = self.game
+            if g and hasattr(g, "_capture_destroy_snapshot"):
+                try:
+                    async with self.db.transaction() as tx:
+                        await g._capture_destroy_snapshot(tx, pid, code, clear_assets=True)
+                except Exception:
+                    log.exception("vacation destroy snapshot %s", code)
+            await self.db.execute(
+                """
+                UPDATE ng_countries
+                SET owner_player_id=NULL,
+                    claimed_at=NULL,
+                    is_destroyed=1,
+                    hp=0
+                WHERE country_code=$1
+                """,
+                (code,),
+            )
+            try:
+                await self.db.execute("DELETE FROM ng_inventory WHERE country_code=$1", (code,))
+            except Exception:
+                pass
+            await self.db.execute(
+                "UPDATE ng_players SET country_code=NULL WHERE player_id=$1",
+                (pid,),
+            )
+            try:
+                if g and getattr(g, "alliances", None) and hasattr(g.alliances, "on_country_destroyed"):
+                    await g.alliances.on_country_destroyed(code)
+            except Exception:
+                log.exception("alliance on vacation destroy")
+            # Public log as requested
+            log_msg = f"💥 کشور {label} از طرف سرور نابود شد."
+            try:
+                if g and hasattr(g, "broadcast_log"):
+                    await g.broadcast_log("destroy", log_msg)
+                else:
+                    await self.publish_log("destroy", log_msg)
+            except Exception:
+                log.exception("broadcast vacation destroy")
+            log.info("vacation server-destroy country=%s pid=%s", code, pid)
+            return label
+        except Exception:
+            log.exception("server destroy vacation country pid=%s code=%s", pid, code)
+            return None
+
     async def end_vacation(self, target: int, auto: bool = False, actor: int | None = None) -> str:
-        """Restore previous rank and staff country after vacation."""
+        """End vacation: destroy any player country, restore previous staff rank."""
         target = int(target)
         row = await self.db.fetchrow(
             "SELECT * FROM ng_staff WHERE player_id=$1",
@@ -781,6 +877,15 @@ class AdminSystem:
         if not prev or prev not in RANK_FA or prev == "vacation":
             prev = "helper"
         now_s = iso()
+
+        # 1) Destroy player-acquired country (normal gameplay during vacation)
+        destroyed_label = None
+        try:
+            destroyed_label = await self._server_destroy_vacation_country(target)
+        except Exception:
+            log.exception("vacation country destroy target=%s", target)
+
+        # 2) Restore staff rank
         await self.db.execute(
             """
             UPDATE ng_staff
@@ -809,21 +914,31 @@ class AdminSystem:
             (hid, target, "vacation", prev, by_id, now_s),
         )
         try:
-            await self.log_action(by_id or target, "staff_vacation_end", target, f"restored={prev} auto={auto}")
+            detail = f"restored={prev} auto={auto}"
+            if destroyed_label:
+                detail += f" destroyed={destroyed_label}"
+            await self.log_action(by_id or target, "staff_vacation_end", target, detail)
         except Exception:
             pass
-        # Notify player if possible
+        # Notify player
         try:
             bot = getattr(self.game, "bot", None) or getattr(self.game, "_bot_ref", None)
             if bot and hasattr(bot, "send_message"):
+                extra = ""
+                if destroyed_label:
+                    extra = f"\nکشور «{destroyed_label}» توسط سرور نابود شد."
                 await bot.send_message(
                     target,
-                    f"✅ Vacation شما تمام شد.\nرنک «{rank_label(prev)}» و کشور استاف بازیابی شد.",
+                    f"✅ Vacation شما تمام شد.{extra}\n"
+                    f"دوباره با رنک «{rank_label(prev)}» به تیم استاف بازگشتید.",
                 )
         except Exception:
             log.exception("notify vacation end %s", target)
         tag = "خودکار" if auto else "دستی"
-        return f"✅ Vacation کاربر {target} پایان یافت ({tag}). رنک بازگردانی‌شده: {rank_label(prev)}"
+        msg = f"✅ Vacation کاربر {target} پایان یافت ({tag}). رنک بازگردانی‌شده: {rank_label(prev)}"
+        if destroyed_label:
+            msg += f"\nکشور نابودشده توسط سرور: {destroyed_label}"
+        return msg
 
     async def process_expired_vacations(self) -> int:
         """End all vacations whose timer has passed. Returns count restored."""

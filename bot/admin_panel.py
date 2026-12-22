@@ -152,6 +152,10 @@ async def handle_admin_callback(game, bot, cq, pid, data, out, reply_message=Non
     if not data or not str(data).startswith("ad:"):
         return False
     data = str(data).strip()
+    # normalize rare prefixes / trailing junk from clients
+    if data.endswith(":"):
+        data = data.rstrip(":")
+    data_l = data.lower()
     adm = await _ensure_admin_sys(game)
     if not adm:
         await out("❌ سیستم ادمین آماده نیست.")
@@ -215,6 +219,40 @@ async def handle_admin_callback(game, bot, cq, pid, data, out, reply_message=Non
     # require duty for staff tools (creator may bypass)
     if not on_duty and rank != "creator" and not data.startswith("ad:owner"):
         await out("ابتدا با /admin یا /aduty وارد On Duty شوید.")
+        return True
+
+    # ── Vacation (early, tolerant match) ───────────────────────────────
+    if data_l in ("ad:vacation", "ad:vac") or data_l.endswith(":vacation"):
+        try:
+            my_rk = (rank or "").lower()
+            can_vac = (
+                my_rk in (
+                    "admin_manager", "co_leader", "manager", "director",
+                    "country_manager", "creator",
+                )
+                or (hasattr(game, "is_primary_owner") and game.is_primary_owner(pid))
+            )
+            if not can_vac:
+                try:
+                    can_vac = await adm.check_perm(pid, "staff.vacation")
+                except Exception:
+                    can_vac = False
+            if not can_vac:
+                await out("❌ فقط مالک و Admin Manager (و بالاتر) می‌توانند Vacation بدهند.")
+                return True
+            from bot.ng_ui import _set_pending, cancel_row
+            await _set_pending(game, pid, "ad_vacation_id")
+            await out(
+                "🏖 Vacation\n"
+                "آیدی عددی یا @یوزرنیم عضو استاف را بفرستید:\n"
+                "مثال: 123456789 یا @username\n\n"
+                "⚠️ فقط اعضای استاف (نه ممبر عادی).\n"
+                "در مدت Vacation مثل پلیر عادی بازی می‌کند؛ با پایان سفر کشورش توسط سرور نابود می‌شود.",
+                _ik([cancel_row()]),
+            )
+        except Exception as e:
+            log.exception("vacation callback")
+            await out(f"❌ خطا در Vacation: {e}")
         return True
 
     if data == "ad:players":
@@ -1091,28 +1129,6 @@ async def handle_admin_callback(game, bot, cq, pid, data, out, reply_message=Non
         )
         return True
 
-    if data == "ad:vacation":
-        can_vac = (
-            (await adm.get_rank(pid) or "") in (
-                "admin_manager", "co_leader", "manager", "director", "country_manager", "creator"
-            )
-            or (hasattr(game, "is_primary_owner") and game.is_primary_owner(pid))
-            or await adm.check_perm(pid, "staff.vacation")
-        )
-        if not can_vac:
-            await out("❌ فقط مالک و Admin Manager (و بالاتر) می‌توانند Vacation بدهند.")
-            return True
-        from bot.ng_ui import _set_pending, cancel_row
-        await _set_pending(game, pid, "ad_vacation_id")
-        await out(
-            "🏖 Vacation\n"
-            "آیدی عددی یا @یوزرنیم عضو استاف را بفرستید:\n"
-            "مثال: 123456789 یا @username\n\n"
-            "⚠️ فقط اعضای استاف (نه ممبر عادی).",
-            _ik([cancel_row()]),
-        )
-        return True
-
     if data.startswith("ad:staffadd:"):
         rk = data.split(":")[-1]
         if rk == "vacation":
@@ -1437,8 +1453,16 @@ async def handle_admin_callback(game, bot, cq, pid, data, out, reply_message=Non
         await out(str(msg)[:3500], _ik([[("↩️", "ad:home")]]))
         return True
 
-    # Last-chance aliases for mass economy buttons
+    # Last-chance aliases
     low = data.lower().replace(" ", "")
+    if "vacation" in low or low in ("ad:vac", "ad:vacation"):
+        from bot.ng_ui import _set_pending, cancel_row
+        await _set_pending(game, pid, "ad_vacation_id")
+        await out(
+            "🏖 Vacation\nآیدی عددی یا @یوزرنیم عضو استاف را بفرستید:",
+            _ik([cancel_row()]),
+        )
+        return True
     if "masstax" in low or low in ("ad:tax", "ad:taxes"):
         if await adm.check_perm(pid, "mass.tax"):
             from bot.ng_ui import _set_pending, cancel_row
