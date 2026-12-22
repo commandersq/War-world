@@ -103,6 +103,20 @@ async def handle_admin_text(game, bot, message, pid, text, reply, out=None) -> b
     if not rank:
         await reply(message, "❌ شما عضو تیم مدیریت نیستید.\nاگر Creator هستید، OWNER_ID را در تنظیمات بررسی کنید.")
         return True
+    if rank == "vacation":
+        left = ""
+        try:
+            left = await adm.vacation_remaining_text(pid)
+        except Exception:
+            pass
+        extra = f"\nزمان باقی‌مانده: {left}" if left else ""
+        await reply(
+            message,
+            "🏖 شما در حالت Vacation هستید.\n"
+            "تا پایان سفر به /admin و /aduty دسترسی ندارید."
+            f"{extra}",
+        )
+        return True
     try:
         msg, newly = await adm.go_on_duty(pid)
     except PermissionError as e:
@@ -153,6 +167,22 @@ async def handle_admin_callback(game, bot, cq, pid, data, out, reply_message=Non
         await out(blocked)
         return True
     rank = await adm.get_rank(pid)
+    if rank == "vacation":
+        left = ""
+        try:
+            left = await adm.vacation_remaining_text(pid)
+        except Exception:
+            pass
+        msg = "🏖 شما در حالت Vacation هستید و به پنل دسترسی ندارید."
+        if left:
+            msg += f"\nزمان باقی‌مانده: {left}"
+        try:
+            if hasattr(cq, "answer"):
+                await cq.answer(text=msg[:180], show_alert=True)
+        except Exception:
+            pass
+        await out(msg)
+        return True
     st = await adm.get_staff(pid)
     # Owner/creator can use without duty for owner panel; others need on duty for most
     on_duty = st and str(st.get("duty_status")) == "on"
@@ -1044,6 +1074,14 @@ async def handle_admin_callback(game, bot, cq, pid, data, out, reply_message=Non
             rows.append([("➖ حذف استاف (در محدوده رنک شما)", "ad:staffrm")])
         else:
             rows.append([("— رنکی برای اعطا ندارید —", "ad:home")])
+        # Vacation next to other ranks — only admin_manager+ / creator
+        can_vac = (
+            my_rank in ("admin_manager", "co_leader", "manager", "director", "country_manager", "creator")
+            or (hasattr(game, "is_primary_owner") and game.is_primary_owner(pid))
+            or await adm.check_perm(pid, "staff.vacation")
+        )
+        if can_vac:
+            rows.append([("🏖 Vacation", "ad:vacation")])
         rows.append([("📋 لیست استاف", "ad:owner:list"), ("↩️", "ad:home")])
         await out(
             "🛡 مدیریت استاف\n"
@@ -1053,8 +1091,39 @@ async def handle_admin_callback(game, bot, cq, pid, data, out, reply_message=Non
         )
         return True
 
+    if data == "ad:vacation":
+        can_vac = (
+            (await adm.get_rank(pid) or "") in (
+                "admin_manager", "co_leader", "manager", "director", "country_manager", "creator"
+            )
+            or (hasattr(game, "is_primary_owner") and game.is_primary_owner(pid))
+            or await adm.check_perm(pid, "staff.vacation")
+        )
+        if not can_vac:
+            await out("❌ فقط مالک و Admin Manager (و بالاتر) می‌توانند Vacation بدهند.")
+            return True
+        from bot.ng_ui import _set_pending, cancel_row
+        await _set_pending(game, pid, "ad_vacation_id")
+        await out(
+            "🏖 Vacation\n"
+            "آیدی عددی یا @یوزرنیم عضو استاف را بفرستید:\n"
+            "مثال: 123456789 یا @username\n\n"
+            "⚠️ فقط اعضای استاف (نه ممبر عادی).",
+            _ik([cancel_row()]),
+        )
+        return True
+
     if data.startswith("ad:staffadd:"):
         rk = data.split(":")[-1]
+        if rk == "vacation":
+            # redirect to vacation flow
+            from bot.ng_ui import _set_pending, cancel_row
+            await _set_pending(game, pid, "ad_vacation_id")
+            await out(
+                "🏖 Vacation\nآیدی عددی یا @یوزرنیم عضو استاف را بفرستید:",
+                _ik([cancel_row()]),
+            )
+            return True
         from bot.ng_ui import _set_pending, cancel_row
         await _set_pending(game, pid, "ad_staff_add_id", rank=rk)
         await out(f"برای رنک «{rank_label(rk)}» آیدی عددی یا @یوزرنیم را بفرستید:\nمثال: 123456789 یا @username", _ik([cancel_row()]))
@@ -1993,6 +2062,86 @@ async def handle_admin_pending(game, bot, message, pid, text, st, reply) -> bool
             await reply(message, f"✅ پیام به بازیکن `{tid}` ارسال شد.", ik([[("👤", f"ad:player:{tid}")]]))
         except Exception as e:
             await reply(message, f"❌ ارسال ناموفق: {e}")
+        return True
+
+    if kind == "ad_vacation_id":
+        token = (text or "").strip()
+        pl = await game.resolve_player_ref(token) if hasattr(game, "resolve_player_ref") else None
+        if not pl:
+            try:
+                digits = token.lstrip("@").translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
+                tid = int(digits)
+                pl = {"player_id": tid}
+            except Exception:
+                await reply(message, "ایدی عددی یا @یوزرنیم معتبر بفرستید.")
+                return True
+        tid = int(pl["player_id"])
+        # Must already be staff
+        target_staff = await adm.get_staff(tid)
+        if not target_staff:
+            await reply(message, "❌ این کاربر عضو استاف نیست. Vacation فقط برای اعضای استاف است.")
+            return True
+        tr = str(target_staff.get("rank") or "").lower()
+        if tr == "vacation":
+            await reply(message, "❌ این کاربر هم‌اکنون در Vacation است.")
+            return True
+        if tr == "creator" or (hasattr(game, "is_primary_owner") and game.is_primary_owner(tid)):
+            await reply(message, "❌ نمی‌توان Creator را Vacation کرد.")
+            return True
+        name = ""
+        try:
+            prow = await game.db.fetchrow(
+                "SELECT display_name, username FROM ng_players WHERE player_id=$1", (tid,)
+            )
+            if prow:
+                name = (prow.get("display_name") or prow.get("username") or "").strip()
+        except Exception:
+            pass
+        label = f"{name} ({tid})" if name else str(tid)
+        from bot.ng_ui import _set_pending, cancel_row
+        await _set_pending(game, pid, "ad_vacation_hours", target=tid)
+        await reply(
+            message,
+            f"🏖 هدف: {label}\nرنک فعلی: {rank_label(tr)}\n\n"
+            f"تعداد ساعت سفر را بنویسید (مثال: 24 یا 48):",
+            ik([cancel_row()]),
+        )
+        return True
+
+    if kind == "ad_vacation_hours":
+        tid = int(st.get("target") or 0)
+        if not tid:
+            await reply(message, "هدف مشخص نیست. دوباره از پنل شروع کنید.")
+            await _clear_pending(game, pid)
+            return True
+        raw = (text or "").strip().translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
+        try:
+            hours = float(raw.replace(",", "."))
+        except Exception:
+            await reply(message, "یک عدد ساعت معتبر بفرستید (مثال: 12 یا 24).")
+            return True
+        if hours <= 0 or hours > 720:
+            await reply(message, "مدت باید بین ۱ تا ۷۲۰ ساعت باشد.")
+            return True
+        try:
+            msg = await adm.start_vacation(pid, tid, hours)
+        except Exception as e:
+            await reply(message, f"❌ {e}")
+            return True
+        await _clear_pending(game, pid)
+        await reply(message, msg, ik([[("🛡 استاف", "ad:staffmgmt")]]))
+        # notify target
+        try:
+            if hasattr(bot, "send_message"):
+                hours_txt = f"{hours:g}" if float(hours) != int(hours) else str(int(hours))
+                await bot.send_message(
+                    tid,
+                    f"🏖 شما برای {hours_txt} ساعت در حالت Vacation قرار گرفتید.\n"
+                    f"تا پایان این مدت به /admin و /aduty دسترسی ندارید.\n"
+                    f"کشور استاف موقتاً برداشته شد؛ آمار duty و بن‌ها حفظ می‌شود.",
+                )
+        except Exception:
+            log.exception("notify vacation target")
         return True
 
     if kind == "ad_staff_add_id":

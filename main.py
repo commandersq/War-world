@@ -351,13 +351,19 @@ async def world_news_loop(game: Game):
 
 
 async def staff_admin_loop(game) -> None:
-    """Duty heartbeat every 20 min + jail sweep."""
+    """Duty heartbeat every 20 min + jail sweep + vacation restore."""
     import asyncio
     # restore duty once at start
     try:
         if getattr(game, "admin_sys", None):
             n = await game.admin_sys.restore_duty_sessions()
             log.info("restored duty sessions=%s", n)
+            try:
+                v0 = await game.admin_sys.process_expired_vacations()
+                if v0:
+                    log.info("startup vacations ended=%s", v0)
+            except Exception:
+                log.exception("startup process_expired_vacations")
     except Exception:
         log.exception("restore duty")
     while True:
@@ -366,7 +372,15 @@ async def staff_admin_loop(game) -> None:
             if getattr(game, "admin_sys", None):
                 touched = await game.admin_sys.duty_heartbeat()
                 expired = await game.admin_sys.sweep_expired_jails()
-                log.info("staff heartbeat sessions=%s jails_expired=%s", touched, expired)
+                vac_done = 0
+                try:
+                    vac_done = await game.admin_sys.process_expired_vacations()
+                except Exception:
+                    log.exception("process_expired_vacations")
+                log.info(
+                    "staff heartbeat sessions=%s jails_expired=%s vacations_ended=%s",
+                    touched, expired, vac_done,
+                )
         except Exception:
             log.exception("staff_admin_loop")
             await asyncio.sleep(60)

@@ -49,11 +49,25 @@ RANK_FA = {
     "director": "Director",
     "country_manager": "Country Manager",
     "creator": "Creator",
+    # Special status (not in RANK_ORDER hierarchy): blocks /admin and /aduty
+    "vacation": "Vacation 🏖",
+}
+
+# Who may grant the vacation status (owner + admin_manager and above)
+VACATION_GRANT_RANKS = {
+    "admin_manager",
+    "co_leader",
+    "manager",
+    "director",
+    "country_manager",
+    "creator",
 }
 
 # permission -> minimum ranks that have it (creator always has all)
 _PERMS: dict[str, set[str]] = {
     "duty.use": set(RANK_ORDER),
+    # vacation grant: only admin_manager+ / creator (not normal staff ranks)
+    "staff.vacation": set(VACATION_GRANT_RANKS),
     "players.view": set(RANK_ORDER),
     "players.search": set(RANK_ORDER),
     "players.warn": set(RANK_ORDER),  # helper+
@@ -208,6 +222,9 @@ def can_assign_rank(actor_rank: str | None, target_new_rank: str) -> bool:
     nr = (target_new_rank or "").lower().strip()
     if not ar or not nr or nr not in RANK_FA:
         return False
+    # vacation is granted only via start_vacation (staff.vacation perm)
+    if nr == "vacation":
+        return ar in VACATION_GRANT_RANKS
     if ar == "creator":
         return nr != "creator"
     allowed = ASSIGNABLE_RANKS.get(ar) or []
@@ -234,6 +251,9 @@ def has_perm(rank: str | None, perm: str) -> bool:
         "co-leader": "co_leader",
     }
     rank = aliases.get(rank, rank)
+    # On vacation: no staff permissions at all
+    if rank == "vacation":
+        return False
     if rank in ("creator", "owner"):
         return True
     allowed = _PERMS.get(perm)
@@ -430,6 +450,8 @@ class AdminSystem:
                 log.exception("admin schema")
         for alt in (
             "ALTER TABLE ng_staff ADD COLUMN country_code TEXT",
+            "ALTER TABLE ng_staff ADD COLUMN previous_rank TEXT",
+            "ALTER TABLE ng_staff ADD COLUMN vacation_until TEXT",
             "ALTER TABLE ng_tickets ADD COLUMN handled_by BIGINT",
             "ALTER TABLE ng_tickets ADD COLUMN accepted_by BIGINT",
             "ALTER TABLE ng_tickets ADD COLUMN accepted_at TEXT",
@@ -473,28 +495,47 @@ class AdminSystem:
             return None
 
     async def get_rank(self, pid: int) -> str | None:
-        # Creator = primary owner from game
+        # Creator = primary owner from game (never vacation)
         g = self.game
         if g and hasattr(g, "is_primary_owner") and g.is_primary_owner(int(pid)):
             return "creator"
+        st = await self.get_staff(pid)
+        if st and str(st.get("rank") or "").lower() == "vacation":
+            # Auto-restore if timer ended
+            until = parse_iso(st.get("vacation_until"))
+            if until and until <= now_utc():
+                try:
+                    await self.end_vacation(int(pid), auto=True)
+                    st = await self.get_staff(pid)
+                except Exception:
+                    log.exception("auto end vacation pid=%s", pid)
+            else:
+                return "vacation"
         if g and hasattr(g, "is_owner") and g.is_owner(int(pid)):
             # co-owners treated as co_leader minimum unless staff rank higher
-            st = await self.get_staff(pid)
             if st:
-                return str(st.get("rank") or "co_leader")
+                rk = str(st.get("rank") or "co_leader")
+                if rk == "vacation":
+                    return "vacation"
+                return rk
             return "co_leader"
-        st = await self.get_staff(pid)
         return str(st["rank"]) if st else None
 
     async def check_perm(self, pid: int, perm: str) -> bool:
         try:
             if self.game and getattr(self.game, "is_primary_owner", None) and self.game.is_primary_owner(int(pid)):
                 return True
-            if self.game and getattr(self.game, "is_owner", None) and self.game.is_owner(int(pid)):
-                return True
         except Exception:
             pass
         rank = await self.get_rank(pid)
+        if rank == "vacation":
+            return False
+        try:
+            if self.game and getattr(self.game, "is_owner", None) and self.game.is_owner(int(pid)):
+                # co-owner still blocked while on vacation (handled above)
+                return True
+        except Exception:
+            pass
         if not rank:
             # fallback: active staff row even if get_rank missed
             try:
@@ -543,6 +584,8 @@ class AdminSystem:
         rank = str(rank).lower().strip()
         if rank not in RANK_FA:
             raise ValueError("رنک نامعتبر است.")
+        if rank == "vacation":
+            raise ValueError("برای Vacation از دکمه «Vacation 🏖» و وارد کردن مدت ساعت استفاده کنید.")
         ar = await self.get_rank(actor)
         if not (
             await self.check_perm(actor, "staff.manage")
@@ -627,6 +670,186 @@ class AdminSystem:
             log.exception("clear staff country on remove %s", target)
         await self.log_action(actor, "staff_remove", target, f"was={st.get('rank')}")
         return f"✅ دسترسی مدیریتی {target} حذف شد؛ کشور استاف برداشته شد و بازیکن فعلاً بدون کشور است."
+
+    # ── Vacation rank ───────────────────────────────────────────────────
+    async def vacation_remaining_text(self, pid: int) -> str:
+        """Human text for remaining vacation time, or empty if not on vacation."""
+        st = await self.get_staff(pid)
+        if not st or str(st.get("rank") or "").lower() != "vacation":
+            return ""
+        until = parse_iso(st.get("vacation_until"))
+        if not until:
+            return "مدت نامشخص"
+        sec = int((until - now_utc()).total_seconds())
+        if sec <= 0:
+            return "تمام‌شده"
+        return format_duty_duration(sec)
+
+    async def start_vacation(self, actor: int, target: int, hours: float) -> str:
+        """Put an existing staff member on vacation for N hours.
+
+        - Only creator / admin_manager+ (staff.vacation)
+        - Target must already be staff (not a normal member)
+        - Country is cleared; duty/ban/team stats are kept
+        - After timer ends, previous rank + staff country are restored
+        """
+        actor = int(actor)
+        target = int(target)
+        if hours <= 0 or hours > 24 * 30:
+            raise ValueError("مدت سفر باید بین ۱ تا ۷۲۰ ساعت باشد.")
+        is_owner = bool(self.game and getattr(self.game, "is_primary_owner", lambda x: False)(actor))
+        if not is_owner and not await self.check_perm(actor, "staff.vacation"):
+            raise PermissionError("فقط مالک یا Admin Manager (و بالاتر) می‌توانند Vacation بدهند.")
+        if self.game and getattr(self.game, "is_primary_owner", lambda x: False)(target):
+            raise PermissionError("نمی‌توان Creator را Vacation کرد.")
+        # Must already be staff — load even if somehow filtered
+        row = await self.db.fetchrow(
+            "SELECT * FROM ng_staff WHERE player_id=$1 AND COALESCE(active,1)=1",
+            (target,),
+        )
+        if not row:
+            raise ValueError("این کاربر عضو استاف نیست. Vacation فقط برای استاف است.")
+        st = dict(row)
+        cur_rank = str(st.get("rank") or "").lower().strip()
+        if cur_rank == "vacation":
+            raise ValueError("این کاربر هم‌اکنون در Vacation است.")
+        if cur_rank == "creator":
+            raise PermissionError("نمی‌توان Creator را Vacation کرد.")
+        if cur_rank not in RANK_FA or cur_rank == "vacation":
+            raise ValueError("رنک فعلی معتبر نیست.")
+
+        # End duty silently
+        if str(st.get("duty_status")) == "on":
+            try:
+                await self.go_off_duty(target, announce=False)
+            except Exception:
+                log.exception("off duty before vacation %s", target)
+
+        until = now_utc() + timedelta(hours=float(hours))
+        until_s = iso(until)
+        now_s = iso()
+        prev = cur_rank
+        await self.db.execute(
+            """
+            UPDATE ng_staff
+            SET rank='vacation',
+                previous_rank=$1,
+                vacation_until=$2,
+                duty_status='off',
+                duty_started_at=NULL
+            WHERE player_id=$3
+            """,
+            (prev, until_s, target),
+        )
+        # Clear staff country only — keep duty/ban/team stats in other tables
+        try:
+            await self.clear_staff_country_on_remove(target)
+        except Exception:
+            log.exception("clear country on vacation %s", target)
+
+        hid = await self._next_id("ng_rank_history")
+        await self.db.execute(
+            """
+            INSERT INTO ng_rank_history (id, player_id, old_rank, new_rank, by_id, created_at)
+            VALUES ($1,$2,$3,$4,$5,$6)
+            """,
+            (hid, target, prev, "vacation", actor, now_s),
+        )
+        await self.log_action(actor, "staff_vacation", target, f"hours={hours} until={until_s} prev={prev}")
+
+        hours_txt = f"{hours:g}" if float(hours) != int(hours) else str(int(hours))
+        return (
+            f"✅ کاربر {target} برای {hours_txt} ساعت Vacation شد.\n"
+            f"رنک قبلی: {rank_label(prev)}\n"
+            f"تا: {until.astimezone(TEHRAN).strftime('%Y/%m/%d %H:%M')} (تهران)\n"
+            f"کشور استاف برداشته شد؛ آمار duty/بن/تیم حفظ شد."
+        )
+
+    async def end_vacation(self, target: int, auto: bool = False, actor: int | None = None) -> str:
+        """Restore previous rank and staff country after vacation."""
+        target = int(target)
+        row = await self.db.fetchrow(
+            "SELECT * FROM ng_staff WHERE player_id=$1",
+            (target,),
+        )
+        if not row:
+            raise ValueError("رکورد استاف یافت نشد.")
+        st = dict(row)
+        if str(st.get("rank") or "").lower() != "vacation":
+            raise ValueError("این کاربر در Vacation نیست.")
+        prev = str(st.get("previous_rank") or "").lower().strip()
+        if not prev or prev not in RANK_FA or prev == "vacation":
+            prev = "helper"
+        now_s = iso()
+        await self.db.execute(
+            """
+            UPDATE ng_staff
+            SET rank=$1,
+                previous_rank=NULL,
+                vacation_until=NULL,
+                active=1,
+                duty_status='off',
+                duty_started_at=NULL
+            WHERE player_id=$2
+            """,
+            (prev, target),
+        )
+        try:
+            await self.apply_staff_account(target)
+        except Exception:
+            log.exception("restore staff account after vacation %s", target)
+
+        hid = await self._next_id("ng_rank_history")
+        by_id = int(actor) if actor is not None else 0
+        await self.db.execute(
+            """
+            INSERT INTO ng_rank_history (id, player_id, old_rank, new_rank, by_id, created_at)
+            VALUES ($1,$2,$3,$4,$5,$6)
+            """,
+            (hid, target, "vacation", prev, by_id, now_s),
+        )
+        try:
+            await self.log_action(by_id or target, "staff_vacation_end", target, f"restored={prev} auto={auto}")
+        except Exception:
+            pass
+        # Notify player if possible
+        try:
+            bot = getattr(self.game, "bot", None) or getattr(self.game, "_bot_ref", None)
+            if bot and hasattr(bot, "send_message"):
+                await bot.send_message(
+                    target,
+                    f"✅ Vacation شما تمام شد.\nرنک «{rank_label(prev)}» و کشور استاف بازیابی شد.",
+                )
+        except Exception:
+            log.exception("notify vacation end %s", target)
+        tag = "خودکار" if auto else "دستی"
+        return f"✅ Vacation کاربر {target} پایان یافت ({tag}). رنک بازگردانی‌شده: {rank_label(prev)}"
+
+    async def process_expired_vacations(self) -> int:
+        """End all vacations whose timer has passed. Returns count restored."""
+        now_s = iso()
+        try:
+            rows = await self.db.fetch(
+                """
+                SELECT player_id FROM ng_staff
+                WHERE rank='vacation'
+                  AND COALESCE(active,1)=1
+                  AND vacation_until IS NOT NULL
+                  AND vacation_until <= $1
+                """,
+                (now_s,),
+            )
+        except Exception:
+            log.exception("list expired vacations")
+            return 0
+        n = 0
+        for r in rows or []:
+            try:
+                await self.end_vacation(int(r["player_id"]), auto=True)
+                n += 1
+            except Exception:
+                log.exception("end vacation pid=%s", r.get("player_id"))
+        return n
 
     async def change_rank(self, actor: int, target: int, new_rank: str) -> str:
         new_rank = str(new_rank).lower().strip()
@@ -885,7 +1108,7 @@ class AdminSystem:
         for r in rows or []:
             pid = int(r["player_id"])
             rank = str(r.get("rank") or "").lower()
-            if rank == "creator":
+            if rank in ("creator", "vacation"):
                 continue
             want = STAFF_COUNTRY_BY_RANK.get(rank)
             if not want:
