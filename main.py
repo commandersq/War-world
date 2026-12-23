@@ -386,6 +386,30 @@ async def staff_admin_loop(game) -> None:
             await asyncio.sleep(60)
 
 
+async def business_loop(game) -> None:
+    """Complete due work jobs + hourly owner payouts."""
+    import asyncio
+    while True:
+        try:
+            biz = getattr(game, "businesses", None)
+            if biz:
+                try:
+                    done = await biz.process_due_work_jobs()
+                    if done:
+                        log.info("business work completed=%s", done)
+                except Exception:
+                    log.exception("business work jobs")
+                try:
+                    pays = await biz.process_owner_payouts()
+                    if pays:
+                        log.info("business owner payouts=%s", pays)
+                except Exception:
+                    log.exception("business owner payouts")
+        except Exception:
+            log.exception("business_loop")
+        await asyncio.sleep(30)
+
+
 async def async_main() -> None:
     settings = load_settings()
     logging.getLogger().setLevel(settings.log_level)
@@ -440,6 +464,7 @@ async def async_main() -> None:
         asyncio.create_task(dm_notice_loop(game, bot))
         game._bot_ref = bot
         asyncio.create_task(staff_admin_loop(game))
+        asyncio.create_task(business_loop(game))
         log.info("Starting Bale bot (python-bale-bot)")
         # python-bale-bot on Railway is the 2.5.0-style package:
         #   Bot.connect() -> get_me() + updater.start() (long-poll forever)

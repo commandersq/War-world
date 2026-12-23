@@ -2253,6 +2253,8 @@ class AdminSystem:
             rows.append([("🛡 مدیریت استاف", "ad:staffmgmt")])
         if has_perm(rank, "players.ban"):
             rows.append([("🚫 بن/آن‌بن", "ad:moderation")])
+        if rank in ("director", "creator", "manager", "country_manager", "co_leader"):
+            rows.append([("🏢 کسب‌وکارها", "ad:biz")])
         if has_perm(rank, "owner.panel") or rank in ("creator", "co_leader", "manager", "director"):
             rows.append([("👑 پنل مالک", "ad:owner")])
         rows.append([("📊 وضعیت Duty", "ad:status")])

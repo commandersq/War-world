@@ -1092,6 +1092,17 @@ async def handle_admin_callback(game, bot, cq, pid, data, out, reply_message=Non
         await out(f"متن پیام برای بازیکن `{tid}` را بفرستید:", _ik([cancel_row()]))
         return True
 
+    # Business central admin (Director / Owner / Manager / Country Manager)
+    if data == "ad:biz" or str(data).startswith("ad:biz"):
+        try:
+            from bot import business_ui as biz_ui
+            if await biz_ui.handle_admin_biz_callback(game, pid, data, out):
+                return True
+        except Exception as e:
+            log.exception("ad:biz")
+            await out(f"❌ خطا در کسب‌وکار: {e}")
+            return True
+
     # Staff management hub
     if data == "ad:staffmgmt" or data == "ad:helpers":
         if not (

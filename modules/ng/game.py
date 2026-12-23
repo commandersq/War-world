@@ -23,6 +23,7 @@ from modules.ng.paid_shop import PaidShopService
 from modules.ng import special_countries as special
 from modules.ng.channel_rewards import ChannelRewards
 from modules.ng.special_countries import PAHLAVI_CODE, PAHLAVI_ALLOWED_PID, PERSONALIZED
+from modules.ng.businesses import BusinessService, BusinessError
 
 log = logging.getLogger(__name__)
 TEHRAN = ZoneInfo("Asia/Tehran")
@@ -87,6 +88,7 @@ class Game:
         self.hacker = HackerService(self)
         self.channel_rewards = ChannelRewards(self)
         self.paid_shop = PaidShopService(self.db, game=self)
+        self.businesses = BusinessService(self)
 
     # ---------- bootstrap ----------
     async def bootstrap(self) -> None:
@@ -94,6 +96,11 @@ class Game:
             await self.alliance_groups.ensure_schema()
         except Exception:
             log.exception("alliance group schema")
+        try:
+            await self.businesses.ensure_schema()
+            log.info("businesses schema ready")
+        except Exception:
+            log.exception("businesses schema")
         # Staff/admin system must be ready before any /admin /aduty command
         try:
             self.admin_sys = AdminSystem(self.db, self)

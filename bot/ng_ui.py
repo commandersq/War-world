@@ -1218,6 +1218,13 @@ def register_handlers(bot, app_ctx: dict):
                             return
                 except Exception:
                     log.exception("staff pending")
+                try:
+                    if kind and str(kind).startswith("biz_"):
+                        from bot import business_ui as biz_ui
+                        if await biz_ui.handle_business_pending(game, bot, message, pid, text, st, reply):
+                            return
+                except Exception:
+                    log.exception("business pending")
                 if kind == "ws_atom_batch_qty":
                     if not code:
                         await _clear_pending(game, pid)
@@ -2561,6 +2568,13 @@ def register_handlers(bot, app_ctx: dict):
                     return
 
                 # Unknown pending step — do not swallow input silently
+                if kind and str(kind).startswith("biz_"):
+                    try:
+                        from bot import business_ui as biz_ui
+                        if await biz_ui.handle_business_pending(game, bot, message, pid, text, st, reply):
+                            return
+                    except Exception:
+                        log.exception("business pending retry")
                 if kind and str(kind).startswith("ad_"):
                     # Re-try admin pending once more (import path / race)
                     try:
@@ -5064,6 +5078,22 @@ def register_handlers(bot, app_ctx: dict):
                 return
 
             
+            if data.startswith("biz:"):
+                try:
+                    if hasattr(cq, "answer"):
+                        await cq.answer(text="…", show_alert=False)
+                except Exception:
+                    pass
+                try:
+                    from bot import business_ui as biz_ui
+                    handled = await biz_ui.handle_business_callback(game, bot, cq, pid, data, out)
+                    if handled:
+                        return
+                except Exception:
+                    log.exception("business callback")
+                    await out("❌ خطا در بخش کسب‌وکار.")
+                    return
+
             if data.startswith("ad:"):
                 try:
                     if hasattr(cq, "answer"):
@@ -5078,6 +5108,12 @@ def register_handlers(bot, app_ctx: dict):
                     log.exception("staff admin callback")
                     await out("❌ خطا در پنل ادمین.")
                     return
+                try:
+                    from bot import business_ui as biz_ui
+                    if await biz_ui.handle_admin_biz_callback(game, pid, data, out):
+                        return
+                except Exception:
+                    log.exception("admin biz callback")
 
             if data == "ng:omassdeduct":
                 try:
