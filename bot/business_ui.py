@@ -109,12 +109,19 @@ async def show_owner_panel(game, pid: int, business_id: int, out, admin_view: bo
     if admin_view:
         ow = b.get("owner_player_id")
         text += f"👑 مالک واقعی: {await _player_label(game, int(ow)) if ow else '—'}\n"
+        text += f"🏷 قیمت خرید: {fmt_money(float(b.get('buy_price') or 0))}\n"
+        text += f"📈 درآمد/عضو: {fmt_money(float(b.get('owner_income_per_member') or 0))}\n"
     rows = [
         [("👥 مشاهده اعضا", f"biz:members:{business_id}:0")],
         [("💰 تنظیم مبلغ ورود", f"biz:feemenu:{business_id}")],
     ]
     if admin_view:
-        rows.append([("👑 تنظیم مالک", f"biz:setowner:{business_id}")])
+        rows.append([("👑 تنظیم مالک جدید", f"biz:setowner:{business_id}")])
+        rows.append([("🗑 حذف مالک فعلی", f"biz:adm:clearowner:{business_id}")])
+        rows.append([("🚫 اخراج همه اعضا", f"biz:adm:kickall:{business_id}")])
+        rows.append([("🏷 تنظیم مبلغ خرید", f"biz:adm:buyprice:{business_id}")])
+        rows.append([("🎖 تنظیم رنک‌ها / حقوق", f"biz:adm:ranks:{business_id}")])
+        rows.append([("⏱ درآمد ساعتی هر عضو", f"biz:adm:income:{business_id}")])
         rows.append([("↩️ لیست کسب‌وکارها", "ad:biz")])
     else:
         rows.append([("🏠 خانه", "ng:home")])
@@ -509,6 +516,127 @@ async def handle_business_callback(game, bot, cq, pid, data, out) -> bool:
         )
         return True
 
+    # ── Admin-only tools on a business ──────────────────────────────────
+    if data.startswith("biz:adm:clearowner:"):
+        bid = int(parts[-1])
+        if not await biz.actor_is_biz_admin(pid):
+            await out("❌ فقط مدیران مجاز.")
+            return True
+        await out(
+            "⚠️ مالک فعلی این کسب‌وکار حذف شود؟\n(مالک جدید بعداً قابل تنظیم است)",
+            _ik([
+                [("✅ تأیید حذف مالک", f"biz:adm:clearownerok:{bid}")],
+                [("❌ انصراف", f"biz:owner:{bid}")],
+            ]),
+        )
+        return True
+
+    if data.startswith("biz:adm:clearownerok:"):
+        bid = int(parts[-1])
+        try:
+            msg = await biz.clear_owner(pid, bid)
+        except BusinessError as e:
+            await out(str(e))
+            return True
+        await out(msg, _ik([[("↩️", f"biz:owner:{bid}")], [("📋 لیست", "ad:biz")]]))
+        return True
+
+    if data.startswith("biz:adm:kickall:") and "ok" not in data:
+        bid = int(parts[-1])
+        if not await biz.actor_is_biz_admin(pid):
+            await out("❌ فقط مدیران مجاز.")
+            return True
+        n = await biz.member_count(bid)
+        await out(
+            f"⚠️ همهٔ {n} عضو این کسب‌وکار اخراج شوند؟\n"
+            f"بدون محدودیت عضویت مجدد.",
+            _ik([
+                [("✅ تأیید اخراج همه", f"biz:adm:kickallok:{bid}")],
+                [("❌ انصراف", f"biz:owner:{bid}")],
+            ]),
+        )
+        return True
+
+    if data.startswith("biz:adm:kickallok:"):
+        bid = int(parts[-1])
+        try:
+            msg = await biz.kick_all_members(pid, bid)
+        except BusinessError as e:
+            await out(str(e))
+            return True
+        await out(msg, _ik([[("↩️", f"biz:owner:{bid}")]]))
+        return True
+
+    if data.startswith("biz:adm:buyprice:"):
+        bid = int(parts[-1])
+        if not await biz.actor_is_biz_admin(pid):
+            await out("❌ فقط مدیران مجاز.")
+            return True
+        from bot.ng_ui import _set_pending
+        await _set_pending(game, pid, "biz_adm_buyprice", business_id=bid)
+        b = await biz.get(bid)
+        await out(
+            f"🏷 مبلغ خرید «{b.get('name')}» را به تومان بنویسید.\n"
+            f"مقدار فعلی: {fmt_money(float((b or {}).get('buy_price') or 0))}\n\n"
+            f"مثال: 7000000000",
+            _ik([_cancel()]),
+        )
+        return True
+
+    if data.startswith("biz:adm:ranks:"):
+        bid = int(parts[-1])
+        if not await biz.actor_is_biz_admin(pid):
+            await out("❌ فقط مدیران مجاز.")
+            return True
+        ranks = await biz.ranks_for(bid)
+        btns = []
+        for r in ranks:
+            lab = f"{r.get('rank_label')} | {fmt_money(r.get('hourly_salary_cap') or 0)}"
+            btns.append([(lab[:60], f"biz:adm:rankedit:{bid}:{r.get('rank_code')}")])
+        btns.append([("↩️", f"biz:owner:{bid}")])
+        await out(
+            "🎖 رنک‌های کسب‌وکار\n"
+            "روی هر رنک بزنید تا سقف حقوق ساعتی آن را تغییر دهید:",
+            _ik(btns),
+        )
+        return True
+
+    if data.startswith("biz:adm:rankedit:"):
+        # biz:adm:rankedit:{bid}:{rank_code}
+        bid = int(parts[3])
+        rc = parts[4] if len(parts) > 4 else ""
+        if not await biz.actor_is_biz_admin(pid):
+            await out("❌ فقط مدیران مجاز.")
+            return True
+        from bot.ng_ui import _set_pending
+        await _set_pending(game, pid, "biz_adm_rankcap", business_id=bid, rank_code=rc)
+        info = await biz.rank_info(bid, rc)
+        await out(
+            f"سقف حقوق ساعتی رنک «{(info or {}).get('rank_label') or rc}» را به تومان بنویسید.\n"
+            f"فعلی: {fmt_money(float((info or {}).get('hourly_salary_cap') or 0))}\n\n"
+            f"مثال برای ۸۰۰ میلیون: 800000000",
+            _ik([_cancel()]),
+        )
+        return True
+
+    if data.startswith("biz:adm:income:"):
+        bid = int(parts[-1])
+        if not await biz.actor_is_biz_admin(pid):
+            await out("❌ فقط مدیران مجاز.")
+            return True
+        from bot.ng_ui import _set_pending
+        await _set_pending(game, pid, "biz_adm_income", business_id=bid)
+        b = await biz.get(bid)
+        cur = float((b or {}).get("owner_income_per_member") or 0)
+        await out(
+            f"⏱ درآمد ساعتی مالک به‌ازای هر عضو\n\n"
+            f"🏢 {b.get('name')}\n"
+            f"مقدار فعلی: {fmt_money(cur)}\n\n"
+            f"به میلیون بنویسید (مثلاً برای ۲۰۰ میلیون فقط بنویسید: 200)",
+            _ik([_cancel()]),
+        )
+        return True
+
     return False
 
 
@@ -608,6 +736,79 @@ async def handle_business_pending(game, bot, message, pid, text, st, reply) -> b
         await reply(message, msg)
         return True
 
+    def _parse_num(raw: str) -> float:
+        s = (raw or "").strip().translate(
+            str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+        )
+        s = re.sub(r"[^\d.]", "", s.replace(",", ""))
+        return float(s)
+
+    if kind == "biz_adm_buyprice":
+        bid = int(st.get("business_id") or 0)
+        try:
+            amount = _parse_num(text)
+        except Exception:
+            await reply(message, "عدد معتبر بفرستید. مثال: 7000000000")
+            return True
+        try:
+            msg = await biz.set_buy_price(pid, bid, amount)
+        except BusinessError as e:
+            await reply(message, str(e))
+            return True
+        await _clear_pending(game, pid)
+        await reply(message, msg)
+        return True
+
+    if kind == "biz_adm_rankcap":
+        bid = int(st.get("business_id") or 0)
+        rc = str(st.get("rank_code") or "")
+        try:
+            amount = _parse_num(text)
+        except Exception:
+            await reply(message, "عدد معتبر بفرستید. مثال: 800000000")
+            return True
+        try:
+            msg = await biz.set_rank_salary_cap(pid, bid, rc, amount)
+        except BusinessError as e:
+            await reply(message, str(e))
+            return True
+        await _clear_pending(game, pid)
+        await reply(message, msg)
+        return True
+
+    if kind == "biz_adm_income":
+        bid = int(st.get("business_id") or 0)
+        try:
+            millions = _parse_num(text)
+        except Exception:
+            await reply(message, "عدد میلیون را بنویسید. مثال: 200")
+            return True
+        amount = millions * 1_000_000.0
+        try:
+            msg = await biz.set_owner_income_per_member(pid, amount, business_id=bid)
+        except BusinessError as e:
+            await reply(message, str(e))
+            return True
+        await _clear_pending(game, pid)
+        await reply(message, msg + "\n✅ ثبت شد.")
+        return True
+
+    if kind == "biz_adm_income_all":
+        try:
+            millions = _parse_num(text)
+        except Exception:
+            await reply(message, "عدد میلیون را بنویسید. مثال: 200")
+            return True
+        amount = millions * 1_000_000.0
+        try:
+            msg = await biz.set_owner_income_per_member(pid, amount, business_id=None)
+        except BusinessError as e:
+            await reply(message, str(e))
+            return True
+        await _clear_pending(game, pid)
+        await reply(message, msg + "\n✅ ثبت شد.")
+        return True
+
     return False
 
 
@@ -627,9 +828,29 @@ async def handle_admin_biz_callback(game, pid, data, out) -> bool:
         for b in rows_b:
             oid = b.get("owner_player_id")
             oname = await _player_label(game, int(oid)) if oid else "بدون مالک"
-            lines.append(f"• {b.get('name')} | مالک: {oname}")
+            per = float(b.get("owner_income_per_member") or 0)
+            lines.append(
+                f"• {b.get('name')} | مالک: {oname} | درآمد/عضو: {fmt_money(per)}"
+            )
             btns.append([(f"{b.get('name')}", f"biz:owner:{b['id']}")])
+        btns.append([("⏱ تنظیم درآمد ساعتی مالک (همه)", "ad:biz:income_all")])
         btns.append([("↩️ پنل ادمین", "ad:home")])
         await out("\n".join(lines), _ik(btns))
         return True
+
+    if data == "ad:biz:income_all":
+        from bot.ng_ui import _set_pending
+        await _set_pending(game, pid, "biz_adm_income_all")
+        await out(
+            "⏱ تنظیم مبلغ دریافت ساعتی مالک\n\n"
+            "می‌خواهید به‌ازای هر عضو که عضو کسب‌وکار می‌شود، "
+            "مالک ساعتی چقدر دریافت کند؟\n\n"
+            "به میلیون بنویسید:\n"
+            "مثال: 200  ← یعنی ۲۰۰ میلیون\n"
+            "مثال: 350  ← یعنی ۳۵۰ میلیون\n\n"
+            "این مقدار روی همه کسب‌وکارهای فعال ثبت می‌شود (جایگزین پیش‌فرض ۲۰۰ میلیون).",
+            _ik([_cancel()]),
+        )
+        return True
+
     return False

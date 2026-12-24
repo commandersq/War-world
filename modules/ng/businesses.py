@@ -524,6 +524,185 @@ class BusinessService:
         name = (pl.get("display_name") or pl.get("username") or str(new_owner_id))
         return f"✅ مالک «{b.get('name')}» به {name} (`{new_owner_id}`) تنظیم شد."
 
+    async def clear_owner(self, admin_id: int, business_id: int) -> str:
+        """Remove current owner without assigning a new one (admin only)."""
+        if not await self.actor_is_biz_admin(admin_id):
+            raise BusinessError("مجوز ندارید.")
+        b = await self.get(business_id)
+        if not b:
+            raise BusinessError("کسب‌وکار یافت نشد.")
+        old = b.get("owner_player_id")
+        if old is None:
+            raise BusinessError("این کسب‌وکار هم‌اکنون مالک ندارد.")
+        now = iso()
+        await self.db.execute(
+            "UPDATE ng_businesses SET owner_player_id=NULL, updated_at=$1 WHERE id=$2",
+            (now, int(business_id)),
+        )
+        hid = await self._next_id("ng_business_owner_history")
+        try:
+            await self.db.execute(
+                """
+                INSERT INTO ng_business_owner_history
+                (id, business_id, old_owner, new_owner, by_admin, created_at)
+                VALUES ($1,$2,$3,NULL,$4,$5)
+                """,
+                (hid, int(business_id), int(old), int(admin_id), now),
+            )
+        except Exception:
+            try:
+                await self.db.execute(
+                    """
+                    INSERT INTO ng_business_owner_history
+                    (business_id, old_owner, new_owner, by_admin, created_at)
+                    VALUES ($1,$2,NULL,$3,$4)
+                    """,
+                    (int(business_id), int(old), int(admin_id), now),
+                )
+            except Exception:
+                log.exception("clear owner history")
+        await self._tx(int(business_id), int(admin_id), "clear_owner", 0, f"old={old}")
+        try:
+            bot = getattr(self.g, "bot", None) or getattr(self.g, "_bot_ref", None)
+            if bot and hasattr(bot, "send_message"):
+                await bot.send_message(
+                    int(old),
+                    f"ℹ️ مالکیت شما بر کسب‌وکار «{b.get('name')}» توسط مدیریت لغو شد.",
+                )
+        except Exception:
+            pass
+        return f"✅ مالک فعلی (`{old}`) از «{b.get('name')}» حذف شد."
+
+    async def kick_all_members(self, admin_id: int, business_id: int) -> str:
+        """Kick every member with no rejoin cooldown (admin only)."""
+        if not await self.actor_is_biz_admin(admin_id):
+            raise BusinessError("مجوز ندارید.")
+        b = await self.get(business_id)
+        if not b:
+            raise BusinessError("کسب‌وکار یافت نشد.")
+        rows = await self.db.fetch(
+            "SELECT player_id FROM ng_business_members WHERE business_id=$1",
+            (int(business_id),),
+        )
+        ids = [int(r["player_id"]) for r in (rows or [])]
+        await self.db.execute(
+            "DELETE FROM ng_business_members WHERE business_id=$1",
+            (int(business_id),),
+        )
+        await self.db.execute(
+            """
+            UPDATE ng_business_work_jobs SET status='cancelled'
+            WHERE business_id=$1 AND status='active'
+            """,
+            (int(business_id),),
+        )
+        # clear rejoin blocks so they can join again immediately
+        await self.db.execute(
+            "DELETE FROM ng_business_rejoin_blocks WHERE business_id=$1",
+            (int(business_id),),
+        )
+        await self._tx(int(business_id), int(admin_id), "kick_all", float(len(ids)), f"n={len(ids)}")
+        bot = getattr(self.g, "bot", None) or getattr(self.g, "_bot_ref", None)
+        for tid in ids:
+            try:
+                if bot and hasattr(bot, "send_message"):
+                    await bot.send_message(
+                        tid,
+                        f"🚫 شما از کسب‌وکار «{b.get('name')}» توسط مدیریت اخراج شدید.\n"
+                        f"محدودیت عضویت مجدد اعمال نشده است.",
+                    )
+            except Exception:
+                pass
+        return f"✅ {len(ids)} عضو از «{b.get('name')}» اخراج شدند (بدون محدودیت عضویت مجدد)."
+
+    async def set_buy_price(self, admin_id: int, business_id: int, price: float) -> str:
+        if not await self.actor_is_biz_admin(admin_id):
+            raise BusinessError("مجوز ندارید.")
+        price = float(price)
+        if price < 0:
+            raise BusinessError("مبلغ خرید نمی‌تواند منفی باشد.")
+        b = await self.get(business_id)
+        if not b:
+            raise BusinessError("کسب‌وکار یافت نشد.")
+        await self.db.execute(
+            "UPDATE ng_businesses SET buy_price=$1, updated_at=$2 WHERE id=$3",
+            (price, iso(), int(business_id)),
+        )
+        await self._tx(int(business_id), int(admin_id), "set_buy_price", price, "")
+        return f"✅ قیمت خرید «{b.get('name')}» روی {fmt_money(price)} تنظیم شد."
+
+    async def set_rank_salary_cap(
+        self, admin_id: int, business_id: int, rank_code: str, cap: float
+    ) -> str:
+        if not await self.actor_is_biz_admin(admin_id):
+            raise BusinessError("مجوز ندارید.")
+        cap = float(cap)
+        if cap < 0:
+            raise BusinessError("سقف حقوق نمی‌تواند منفی باشد.")
+        info = await self.rank_info(business_id, rank_code)
+        if not info:
+            raise BusinessError("رنک یافت نشد.")
+        await self.db.execute(
+            """
+            UPDATE ng_business_ranks
+            SET hourly_salary_cap=$1
+            WHERE business_id=$2 AND rank_code=$3
+            """,
+            (cap, int(business_id), str(rank_code)),
+        )
+        await self._tx(
+            int(business_id), int(admin_id), "set_rank_cap", cap, f"rank={rank_code}"
+        )
+        return (
+            f"✅ سقف حقوق ساعتی رنک «{info.get('rank_label')}» "
+            f"روی {fmt_money(cap)} تنظیم شد."
+        )
+
+    async def set_owner_income_per_member(
+        self, admin_id: int, amount: float, business_id: int | None = None
+    ) -> str:
+        """Set hourly owner income per member (absolute amount, not millions).
+
+        If business_id is None, updates ALL active businesses.
+        """
+        if not await self.actor_is_biz_admin(admin_id):
+            raise BusinessError("مجوز ندارید.")
+        amount = float(amount)
+        if amount < 0:
+            raise BusinessError("مبلغ نمی‌تواند منفی باشد.")
+        now = iso()
+        if business_id is not None:
+            b = await self.get(int(business_id))
+            if not b:
+                raise BusinessError("کسب‌وکار یافت نشد.")
+            await self.db.execute(
+                """
+                UPDATE ng_businesses
+                SET owner_income_per_member=$1, updated_at=$2
+                WHERE id=$3
+                """,
+                (amount, now, int(business_id)),
+            )
+            await self._tx(int(business_id), int(admin_id), "set_owner_income", amount, "single")
+            return (
+                f"✅ درآمد ساعتی مالک «{b.get('name')}» به‌ازای هر عضو "
+                f"روی {fmt_money(amount)} تنظیم شد."
+            )
+        await self.db.execute(
+            """
+            UPDATE ng_businesses
+            SET owner_income_per_member=$1, updated_at=$2
+            WHERE COALESCE(active,1)=1
+            """,
+            (amount, now),
+        )
+        await self._tx(0, int(admin_id), "set_owner_income_all", amount, "all")
+        return (
+            f"✅ درآمد ساعتی مالک برای همه کسب‌وکارها به‌ازای هر عضو "
+            f"روی {fmt_money(amount)} تنظیم شد.\n"
+            f"(جایگزین مقدار پیش‌فرض ۲۰۰ میلیون)"
+        )
+
     # ── Join fee settings ───────────────────────────────────────────────
     async def set_join_free(self, owner_id: int, business_id: int) -> str:
         await self._assert_owner_or_admin(owner_id, business_id, manage=True)
@@ -595,7 +774,11 @@ class BusinessService:
                 )
         owner_id = b.get("owner_player_id")
         now = iso()
-        # atomic-ish: money then membership
+        if fee > 0 and not owner_id:
+            raise BusinessError(
+                "این کسب‌وکار فعلاً مالک ندارد؛ ورود پولی ممکن نیست. بعداً تلاش کنید."
+            )
+        # Transfer entry fee → owner pocket (must be recorded)
         if fee > 0 and owner_id:
             cash = await self.g.get_player_cash(int(player_id))
             if cash < fee:
@@ -603,7 +786,13 @@ class BusinessService:
             await self.g.set_player_cash(int(player_id), cash - fee)
             oc = await self.g.get_player_cash(int(owner_id))
             await self.g.set_player_cash(int(owner_id), oc + fee)
-            await self._tx(business_id, player_id, "join_fee", fee, f"to_owner={owner_id}")
+            await self._tx(
+                int(business_id),
+                int(player_id),
+                "join_fee",
+                fee,
+                f"to_owner={owner_id}",
+            )
         ranks = await self.ranks_for(business_id)
         default_rank = "employee"
         if ranks:
@@ -627,7 +816,7 @@ class BusinessService:
                 """,
                 (mid, int(business_id), int(player_id), default_rank, now),
             )
-        # notify owner
+        # notify owner — explicit entry-fee message when paid
         if owner_id:
             try:
                 bot = getattr(self.g, "bot", None) or getattr(self.g, "_bot_ref", None)
@@ -637,19 +826,22 @@ class BusinessService:
                 )
                 uname = (pl or {}).get("display_name") or (pl or {}).get("username") or str(player_id)
                 if bot and hasattr(bot, "send_message"):
-                    await bot.send_message(
-                        int(owner_id),
-                        f"🎉 عضو جدیدی به کسب‌وکار شما پیوست!\n\n"
-                        f"🏢 کسب‌وکار: {b.get('name')}\n"
-                        f"👤 عضو جدید: {uname}\n"
-                        f"💵 مبلغ دریافتی شما: {fmt_money(fee)}\n\n"
-                        f"✅ مبلغ ورودی مستقیماً به حساب شما واریز شد."
-                        if fee > 0 else
-                        f"🎉 عضو جدیدی به کسب‌وکار شما پیوست!\n\n"
-                        f"🏢 کسب‌وکار: {b.get('name')}\n"
-                        f"👤 عضو جدید: {uname}\n"
-                        f"💵 مبلغ دریافتی شما: ۰ (ورود رایگان)",
-                    )
+                    if fee > 0:
+                        msg = (
+                            f"🎉 عضو جدیدی به کسب‌وکار شما پیوست!\n\n"
+                            f"🏢 کسب‌وکار: {b.get('name')}\n"
+                            f"👤 عضو جدید: {uname}\n"
+                            f"💵 به‌خاطر ورودی {fmt_money(fee)} پول دریافت کردید.\n\n"
+                            f"✅ مبلغ ورودی مستقیماً به حساب (جیب) شما واریز و ثبت شد."
+                        )
+                    else:
+                        msg = (
+                            f"🎉 عضو جدیدی به کسب‌وکار شما پیوست!\n\n"
+                            f"🏢 کسب‌وکار: {b.get('name')}\n"
+                            f"👤 عضو جدید: {uname}\n"
+                            f"💵 مبلغ دریافتی شما: ۰ (ورود رایگان)"
+                        )
+                    await bot.send_message(int(owner_id), msg)
             except Exception:
                 log.exception("notify owner join")
         return f"✅ با موفقیت به «{b.get('name')}» پیوستید."
