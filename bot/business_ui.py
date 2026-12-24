@@ -199,7 +199,7 @@ async def handle_business_callback(game, bot, cq, pid, data, out) -> bool:
         await out(text, _ik(rows))
         return True
 
-    if data.startswith("biz:owner:"):
+    if data.startswith("biz:owner:") or data.startswith("biz:adm:panel:"):
         bid = int(parts[-1])
         b = await biz.get(bid)
         if not b:
@@ -207,10 +207,17 @@ async def handle_business_callback(game, bot, cq, pid, data, out) -> bool:
             return True
         is_owner = b.get("owner_player_id") is not None and int(b["owner_player_id"]) == int(pid)
         is_adm = await biz.actor_is_biz_admin(pid)
+        force_admin = data.startswith("biz:adm:panel:")
+        if force_admin and not is_adm:
+            await out("❌ فقط مدیران مجاز.")
+            return True
         if not is_owner and not is_adm:
             await out("❌ فقط مالک یا ادمین مجاز.")
             return True
-        await show_owner_panel(game, pid, bid, out, admin_view=is_adm and not is_owner)
+        # From /aduty list always show admin tools; also if staff has biz access
+        await show_owner_panel(
+            game, pid, bid, out, admin_view=bool(is_adm or force_admin)
+        )
         return True
 
     if data.startswith("biz:join:"):
@@ -832,7 +839,8 @@ async def handle_admin_biz_callback(game, pid, data, out) -> bool:
             lines.append(
                 f"• {b.get('name')} | مالک: {oname} | درآمد/عضو: {fmt_money(per)}"
             )
-            btns.append([(f"{b.get('name')}", f"biz:owner:{b['id']}")])
+            # Force admin panel tools (clear owner, kick all, ranks, buy price, ...)
+            btns.append([(f"{b.get('name')}", f"biz:adm:panel:{b['id']}")])
         btns.append([("⏱ تنظیم درآمد ساعتی مالک (همه)", "ad:biz:income_all")])
         btns.append([("↩️ پنل ادمین", "ad:home")])
         await out("\n".join(lines), _ik(btns))
