@@ -568,6 +568,9 @@ class Game:
                     (UN_CODE, self.owner_id),
                 )
 
+    # Hard cap for treasury granted when claiming any country (even with saved cash)
+    CLAIM_TREASURY_CAP = 5_000_000_000.0  # 5 billion — never more on claim
+
     def starting_capital(self, code: str) -> float:
         """Initial treasury on first claim: random 500M–700M for every country."""
         return float(random.randint(500_000_000, 700_000_000))
@@ -1320,16 +1323,24 @@ class Game:
             cash = float(await self.get_player_cash(int(pid)) or 0)
         except Exception:
             cash = 0.0
-        # NEVER replace saved cash with country starting capital after reset.
-        # Only brand-new players (cash == 0) receive country starting capital.
+        # Base: reuse saved cash if any, else random starting capital.
+        # HARD RULE: on claim, country budget is never above CLAIM_TREASURY_CAP (5B),
+        # even if previous income/cash was higher.
+        cap = float(getattr(self, "CLAIM_TREASURY_CAP", 5_000_000_000.0) or 5_000_000_000.0)
         if cash > 0:
-            start_money = float(cash)
+            start_money = min(float(cash), cap)
         else:
-            start_money = float(capital)
+            start_money = min(float(capital), cap)
             try:
-                await self.set_player_cash(int(pid), float(capital))
+                await self.set_player_cash(int(pid), float(start_money))
             except Exception:
                 log.exception("seed player cash on claim")
+        # Align persistent cash so a huge old balance cannot leak past the claim cap
+        if cash > cap:
+            try:
+                await self.set_player_cash(int(pid), float(start_money))
+            except Exception:
+                log.exception("cap player cash on claim")
         await self.assert_can_claim_country(int(pid))
         async with self.db.transaction() as tx:
             c = await tx.fetchrow(

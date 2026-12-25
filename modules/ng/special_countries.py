@@ -22,6 +22,14 @@ ACHAEMENID_FLAG = "🇮🇷"
 ACHAEMENID_ALLOWED_PID = 678389639
 ACHAEMENID_ENTITY = "special"
 
+# Iran (Aryan government) led by Cyrus the Great — exclusive player
+ARYAN_CODE = "IRA"
+ARYAN_NAME_FA = "ایران (حکومت آریایی)"
+ARYAN_NAME_EN = "Iran (Aryan Government)"
+ARYAN_FLAG = "☀️"
+ARYAN_ALLOWED_PID = 1852000807
+ARYAN_ENTITY = "special"
+
 # registry for personalized countries
 PERSONALIZED: dict[str, dict[str, Any]] = {
     PAHLAVI_CODE: {
@@ -45,6 +53,20 @@ PERSONALIZED: dict[str, dict[str, Any]] = {
         "flag": ACHAEMENID_FLAG,
         "allowed_pid": ACHAEMENID_ALLOWED_PID,
         "entity_type": ACHAEMENID_ENTITY,
+        "capital_fa": "پاسارگاد",
+        "leader_fa": "کوروش کبیر",
+        "leader_title_fa": "شاهنشاه",
+        "currency_code": "IRR",
+        "currency_name_fa": "تومان",
+        "npt": 1,
+    },
+    ARYAN_CODE: {
+        "code": ARYAN_CODE,
+        "name_fa": ARYAN_NAME_FA,
+        "name_en": ARYAN_NAME_EN,
+        "flag": ARYAN_FLAG,
+        "allowed_pid": ARYAN_ALLOWED_PID,
+        "entity_type": ARYAN_ENTITY,
         "capital_fa": "پاسارگاد",
         "leader_fa": "کوروش کبیر",
         "leader_title_fa": "شاهنشاه",
