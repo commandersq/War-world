@@ -764,12 +764,12 @@ class BusinessService:
             fee = float(b.get("join_fee") or 0)
             if fee < JOIN_FEE_MIN:
                 raise BusinessError("مبلغ ورود نامعتبر است. با مالک تماس بگیرید.")
-            cash = await self.g.get_player_cash(int(player_id))
-            if cash < fee:
+            bal = await self.player_balance(int(player_id))
+            if bal < fee:
                 raise BusinessError(
                     f"❌ موجودی شما برای ورود به این کسب‌وکار کافی نیست.\n\n"
                     f"💰 هزینه ورود: {fmt_money(fee)}\n"
-                    f"💳 موجودی فعلی: {fmt_money(cash)}\n"
+                    f"💳 موجودی فعلی: {fmt_money(bal)}\n"
                     f"📌 حداقل مبلغ موردنیاز: {fmt_money(fee)}"
                 )
         owner_id = b.get("owner_player_id")
@@ -778,14 +778,14 @@ class BusinessService:
             raise BusinessError(
                 "این کسب‌وکار فعلاً مالک ندارد؛ ورود پولی ممکن نیست. بعداً تلاش کنید."
             )
-        # Transfer entry fee → owner pocket (must be recorded)
+        # Transfer entry fee → owner treasury/cash (must be recorded)
         if fee > 0 and owner_id:
-            cash = await self.g.get_player_cash(int(player_id))
-            if cash < fee:
-                raise BusinessError("موجودی کافی نیست.")
-            await self.g.set_player_cash(int(player_id), cash - fee)
-            oc = await self.g.get_player_cash(int(owner_id))
-            await self.g.set_player_cash(int(owner_id), oc + fee)
+            await self.debit_player_money(
+                int(player_id), fee, reason=f"biz_join_fee:{business_id}"
+            )
+            await self.credit_player_money(
+                int(owner_id), fee, reason=f"biz_join_fee_in:{business_id}"
+            )
             await self._tx(
                 int(business_id),
                 int(player_id),
@@ -1217,20 +1217,53 @@ class BusinessService:
         else:
             tax = fund * 0.30
             net = fund * 0.70
-        # zero fund first
-        await self.db.execute(
+        if net <= 0:
+            raise BusinessError("مبلغ قابل برداشت صفر است.")
+
+        # Claim fund: only the UPDATE that matches current fund may credit
+        status = await self.db.execute(
             """
             UPDATE ng_business_members SET salary_fund=0
-            WHERE business_id=$1 AND player_id=$2 AND salary_fund=$3
+            WHERE business_id=$1 AND player_id=$2 AND ABS(salary_fund - $3) < 0.01
             """,
             (bid, int(player_id), fund),
         )
-        check = await self.get_member(bid, player_id)
-        if check and float(check.get("salary_fund") or 0) > 0:
-            # concurrent withdraw
+        # asyncpg: "UPDATE 1" / "UPDATE 0"
+        matched = False
+        try:
+            matched = str(status or "").strip().upper() in ("UPDATE 1", "UPDATE 1") or str(
+                status or ""
+            ).endswith(" 1")
+            if not matched and str(status or "").upper().startswith("UPDATE"):
+                # parse "UPDATE N"
+                parts = str(status).split()
+                matched = len(parts) >= 2 and int(float(parts[-1])) >= 1
+        except Exception:
+            matched = False
+        if not matched:
+            # verify: if already zero, someone else claimed
+            check = await self.get_member(bid, player_id)
+            left = float((check or {}).get("salary_fund") or 0)
+            if left <= 1e-6:
+                raise BusinessError("این حقوق قبلاً برداشت شده است.")
             raise BusinessError("لطفاً دوباره تلاش کنید.")
-        cash = await self.g.get_player_cash(int(player_id))
-        await self.g.set_player_cash(int(player_id), cash + net)
+
+        try:
+            await self.credit_player_money(
+                int(player_id), net, reason=f"biz_salary:{bid}"
+            )
+        except Exception as e:
+            try:
+                await self.db.execute(
+                    """
+                    UPDATE ng_business_members SET salary_fund=$1
+                    WHERE business_id=$2 AND player_id=$3 AND salary_fund=0
+                    """,
+                    (fund, bid, int(player_id)),
+                )
+            except Exception:
+                log.exception("restore salary_fund after failed credit")
+            raise BusinessError(f"واریز ناموفق بود: {e}")
         await self._tx(bid, player_id, "salary_withdraw", net, f"tax={tax:.0f}")
         b = await self.get(bid)
         return (
@@ -1239,7 +1272,7 @@ class BusinessService:
             f"💵 مبلغ اولیه: {fmt_money(fund)}\n"
             f"🏛 مالیات: {fmt_money(tax)}\n"
             f"💰 دریافتی نهایی: {fmt_money(net)}\n\n"
-            f"واریز به حساب شما با موفقیت انجام شد."
+            f"واریز به حساب (خزانه کشور) شما با موفقیت انجام شد."
         )
 
     # ── Owner hourly payout ─────────────────────────────────────────────
@@ -1297,8 +1330,14 @@ class BusinessService:
                     )
                 except Exception:
                     continue  # already paid
-            cash = await self.g.get_player_cash(int(owner))
-            await self.g.set_player_cash(int(owner), cash + amount)
+            # Credit country treasury (visible balance) — not cash-only
+            try:
+                await self.credit_player_money(
+                    int(owner), amount, reason=f"biz_owner_income:{bid}:{period}"
+                )
+            except Exception:
+                log.exception("owner income credit failed bid=%s owner=%s", bid, owner)
+                # do not remove payout row — prevents spam retries same hour; log for manual fix
             await self.db.execute(
                 "UPDATE ng_businesses SET last_owner_payout_at=$1 WHERE id=$2",
                 (now, bid),
@@ -1313,7 +1352,7 @@ class BusinessService:
                         f"🏢 کسب‌وکار: {b.get('name')}\n"
                         f"👥 تعداد اعضا: {members}\n"
                         f"💵 مبلغ واریزی: {fmt_money(amount)}\n\n"
-                        f"✅ این مبلغ به حساب شما اضافه شد.",
+                        f"✅ این مبلغ به خزانه کشور / حساب شما اضافه شد.",
                     )
             except Exception:
                 log.exception("notify owner income")
@@ -1321,6 +1360,106 @@ class BusinessService:
         return n
 
     # ── Helpers ─────────────────────────────────────────────────────────
+    async def _player_country_code(self, pid: int) -> str | None:
+        """Live owned country code for a player (preferred over stale cache)."""
+        pid = int(pid)
+        try:
+            if hasattr(self.g, "resolve_country_for_player"):
+                code = await self.g.resolve_country_for_player(pid)
+                if code:
+                    return str(code)
+        except Exception:
+            log.exception("resolve_country_for_player %s", pid)
+        try:
+            row = await self.db.fetchrow(
+                """
+                SELECT country_code FROM ng_countries
+                WHERE owner_player_id=$1 AND COALESCE(is_destroyed,0)=0
+                ORDER BY country_code LIMIT 1
+                """,
+                (pid,),
+            )
+            if row and row.get("country_code"):
+                return str(row["country_code"])
+        except Exception:
+            log.exception("lookup country for pid %s", pid)
+        return None
+
+    async def credit_player_money(
+        self, pid: int, amount: float, *, reason: str = "business"
+    ) -> None:
+        """Credit money where the player actually sees it: country treasury (+ cash sync).
+
+        World War UI shows country treasury, not ng_players.cash alone.
+        If the player has no country, fall back to persistent cash only.
+        """
+        amount = float(amount)
+        if amount <= 0:
+            return
+        pid = int(pid)
+        code = await self._player_country_code(pid)
+        if code and hasattr(self.g, "adjust_treasury"):
+            try:
+                await self.g.adjust_treasury(
+                    code, amount, actor=pid, reason=reason, allow_negative=False
+                )
+                return
+            except Exception:
+                log.exception("adjust_treasury credit pid=%s code=%s amt=%s", pid, code, amount)
+        # fallback: cash only (no country / adjust failed)
+        try:
+            cash = await self.g.get_player_cash(pid)
+            await self.g.set_player_cash(pid, float(cash) + amount)
+        except Exception:
+            log.exception("cash credit fallback pid=%s amt=%s", pid, amount)
+
+    async def debit_player_money(
+        self, pid: int, amount: float, *, reason: str = "business"
+    ) -> None:
+        """Debit from country treasury (preferred) or cash."""
+        amount = float(amount)
+        if amount <= 0:
+            return
+        pid = int(pid)
+        code = await self._player_country_code(pid)
+        if code and hasattr(self.g, "adjust_treasury"):
+            try:
+                await self.g.adjust_treasury(
+                    code, -amount, actor=pid, reason=reason, allow_negative=False
+                )
+                return
+            except Exception as e:
+                # try cash if treasury insufficient
+                log.warning("treasury debit failed pid=%s: %s — trying cash", pid, e)
+        cash = await self.g.get_player_cash(pid)
+        if cash + 1e-6 < amount:
+            raise BusinessError(
+                f"❌ موجودی کافی نیست.\n💰 لازم: {fmt_money(amount)}\n💳 موجودی: {fmt_money(cash)}"
+            )
+        await self.g.set_player_cash(pid, float(cash) - amount)
+
+    async def player_balance(self, pid: int) -> float:
+        """Best visible balance: max(treasury, cash) like shop does."""
+        pid = int(pid)
+        bal = 0.0
+        try:
+            cash = float(await self.g.get_player_cash(pid) or 0)
+            bal = max(bal, cash)
+        except Exception:
+            pass
+        code = await self._player_country_code(pid)
+        if code:
+            try:
+                row = await self.db.fetchrow(
+                    "SELECT treasury FROM ng_countries WHERE country_code=$1",
+                    (code,),
+                )
+                if row:
+                    bal = max(bal, float(row.get("treasury") or 0))
+            except Exception:
+                pass
+        return bal
+
     async def _tx(
         self, business_id: int, player_id: int | None, kind: str, amount: float, meta: str = ""
     ) -> None:
